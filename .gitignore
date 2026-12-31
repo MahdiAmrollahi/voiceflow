@@ -1,0 +1,14 @@
+/target/
+*.pdb
+*.tmp
+*.part
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.wav
+*.db
+*.db-wal
+*.db-shm
+.vscode/
+.idea/
