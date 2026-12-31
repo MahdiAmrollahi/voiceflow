@@ -1,7 +1,10 @@
 use crate::config::{contains_rtl, format_duration};
 use crate::controller::{AppController, RecordingState};
 use crate::ui::theme::Theme;
-use crate::windows_integration::{configure_floating_widget_hwnd, position_widget_top_center};
+use crate::windows_integration::{
+    configure_floating_widget_hwnd, default_widget_anchor, get_cursor_pos, is_left_mouse_down,
+    position_widget_around_anchor,
+};
 use gpui::{
     Context, FontWeight, Hsla, MouseButton, SharedString, Window, div, prelude::*, px, rgba, size,
 };
@@ -9,15 +12,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const COLLAPSED_W: f32 = 148.0;
-pub const COLLAPSED_H: f32 = 38.0;
+pub const COLLAPSED_W: f32 = 136.0;
+pub const COLLAPSED_H: f32 = 36.0;
 pub const EXPANDED_W: f32 = 476.0;
 pub const EXPANDED_H: f32 = 114.0;
 
-// Lush, visible animation durations (instead of snappy ~100ms jumps)
-const EXPAND_DURATION_SECS: f32 = 0.42;
-const COLLAPSE_DURATION_SECS: f32 = 0.34;
-const WORD_FADE_SECS: f32 = 0.48;
+const EXPAND_DURATION_SECS: f32 = 0.40;
+const COLLAPSE_DURATION_SECS: f32 = 0.32;
+const WORD_FADE_SECS: f32 = 0.45;
 
 pub struct FloatingWidgetView {
     controller: Arc<AppController>,
@@ -26,13 +28,23 @@ pub struct FloatingWidgetView {
     last_dark: bool,
     hovered: bool,
     hover_leave_at: Option<Instant>,
-    // Linear 0.0..=1.0 progress mapped through smootherstep for buttery ease-in-out
+    // User-movable anchor in physical screen pixels: (horizontal center, top edge)
+    anchor_center_x: i32,
+    anchor_top_y: i32,
+    last_scale: f32,
+    // Direct Win32 screen-cursor dragging (works reliably with WS_EX_NOACTIVATE!)
+    dragging: bool,
+    drag_moved: bool,
+    drag_start_cursor: (i32, i32),
+    drag_start_anchor: (i32, i32),
+    drag_started_collapsed: bool,
+    // Smooth hover morph state
     expand_t: f32,
     rendered_ease: f32,
     // Fluid audio waveform state
     smooth_level: f32,
     wave_phase: f32,
-    // Smooth typewriter + word fade reveal state
+    // Smooth typewriter + word reveal state
     target_preview: String,
     shown_chars: usize,
     char_accum: f32,
@@ -47,7 +59,6 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Ken Perlin's quintic smootherstep: silky zero-velocity start AND gentle landing.
 fn smootherstep(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
@@ -66,7 +77,6 @@ fn take_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// Keeps the trailing portion of long text so newly typed words are always visible without clipping.
 fn tail_window(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
@@ -99,20 +109,28 @@ impl FloatingWidgetView {
         let last_version = snap.version;
         let last_dark = Theme::for_mode(snap.config.theme).is_dark;
         let hwnd = extract_win32_hwnd(window);
+        let scale = window.scale_factor();
+        let (anchor_center_x, anchor_top_y) = snap
+            .config
+            .widget_position
+            .unwrap_or_else(|| default_widget_anchor(scale));
+
         if hwnd != 0 {
             configure_floating_widget_hwnd(hwnd, last_dark);
             window.resize(size(px(COLLAPSED_W), px(COLLAPSED_H)));
-            position_widget_top_center(
+            position_widget_around_anchor(
                 hwnd,
+                anchor_center_x,
+                anchor_top_y,
                 COLLAPSED_W,
                 COLLAPSED_H,
-                window.scale_factor(),
+                scale,
                 true,
             );
         }
 
-        // Smooth 60fps ticker while animating, recording, or revealing text;
-        // drops back to calm 110ms when idle to keep CPU near 0%.
+        // Smooth 60fps ticker while dragging, morphing, recording, or revealing text;
+        // drops back to calm 100ms when idle so CPU stays near 0%.
         let ctrl = controller.clone();
         cx.spawn(async move |this, cx| {
             let mut seen = last_version;
@@ -124,12 +142,12 @@ impl FloatingWidgetView {
                         let target_len = v.target_preview.chars().count();
                         let typing = v.shown_chars < target_len || v.word_fade_t < 1.0;
                         let is_rec = ctrl.snapshot().recording.is_recording();
-                        morphing || typing || is_rec || v.hover_leave_at.is_some()
+                        v.dragging || morphing || typing || is_rec || v.hover_leave_at.is_some()
                     })
                     .unwrap_or(false);
 
                 cx.background_executor()
-                    .timer(Duration::from_millis(if needs_60fps { 16 } else { 110 }))
+                    .timer(Duration::from_millis(if needs_60fps { 16 } else { 100 }))
                     .await;
 
                 let ver = ctrl.version();
@@ -155,19 +173,65 @@ impl FloatingWidgetView {
                         view.last_version = ver;
                     }
 
-                    // Debounced collapse so tiny cursor slips don't snap the island shut
-                    if let Some(left_at) = view.hover_leave_at
-                        && left_at.elapsed() >= Duration::from_millis(260)
+                    // --- Direct Win32 cursor drag loop (works 100% with WS_EX_NOACTIVATE!) ---
+                    if view.dragging {
+                        view.hover_leave_at = None;
+                        if is_left_mouse_down() {
+                            if let Some((cx_pos, cy_pos)) = get_cursor_pos() {
+                                let dx = cx_pos - view.drag_start_cursor.0;
+                                let dy = cy_pos - view.drag_start_cursor.1;
+                                if dx.abs() > 4 || dy.abs() > 4 {
+                                    view.drag_moved = true;
+                                }
+                                if view.drag_moved {
+                                    view.anchor_center_x = view.drag_start_anchor.0 + dx;
+                                    view.anchor_top_y = view.drag_start_anchor.1 + dy;
+                                    // Reposition immediately in OS screen space for 60fps smoothness
+                                    let ease = smootherstep(view.expand_t);
+                                    let w = lerp(COLLAPSED_W, EXPANDED_W, ease);
+                                    let h = lerp(COLLAPSED_H, EXPANDED_H, ease);
+                                    position_widget_around_anchor(
+                                        view.hwnd,
+                                        view.anchor_center_x,
+                                        view.anchor_top_y,
+                                        w,
+                                        h,
+                                        view.last_scale,
+                                        true,
+                                    );
+                                    dirty = true;
+                                }
+                            }
+                        } else {
+                            // Mouse released!
+                            view.dragging = false;
+                            if view.drag_moved {
+                                view.controller
+                                    .save_widget_anchor(view.anchor_center_x, view.anchor_top_y);
+                            } else if view.drag_started_collapsed {
+                                // Quick click without dragging toggles recording cleanly
+                                view.controller.toggle_recording();
+                            }
+                            view.drag_moved = false;
+                            dirty = true;
+                        }
+                    }
+
+                    // Debounced collapse when pointer leaves (paused while dragging)
+                    if !view.dragging
+                        && let Some(left_at) = view.hover_leave_at
+                        && left_at.elapsed() >= Duration::from_millis(280)
                     {
                         view.hover_leave_at = None;
                         view.hovered = false;
                         dirty = true;
                     }
 
-                    // Linear time progress driven into smootherstep curve for graceful expand/collapse
+                    // Smooth hover expand/collapse timeline
                     let target_expand = if view.hovered { 1.0 } else { 0.0 };
                     if view.expand_t < target_expand {
-                        view.expand_t = (view.expand_t + dt / EXPAND_DURATION_SECS).min(target_expand);
+                        view.expand_t =
+                            (view.expand_t + dt / EXPAND_DURATION_SECS).min(target_expand);
                         dirty = true;
                     } else if view.expand_t > target_expand {
                         view.expand_t =
@@ -175,11 +239,11 @@ impl FloatingWidgetView {
                         dirty = true;
                     }
 
-                    // Smooth microphone level follower for fluid waveform motion
+                    // Smooth microphone level follower for organic liquid wave motion
                     let lvl_speed = if live_level > view.smooth_level {
-                        18.0
+                        16.0
                     } else {
-                        7.5
+                        6.5
                     };
                     let lvl_factor = 1.0 - (-lvl_speed * dt).exp();
                     view.smooth_level += (live_level - view.smooth_level) * lvl_factor;
@@ -187,17 +251,14 @@ impl FloatingWidgetView {
                         view.smooth_level = 0.0;
                     }
 
-                    let phase_speed = if is_rec { 8.0 } else { 2.0 };
+                    let phase_speed = if is_rec { 7.5 } else { 2.1 };
                     view.wave_phase =
                         (view.wave_phase + phase_speed * dt) % (std::f32::consts::TAU * 100.0);
-                    if is_rec || view.hovered {
-                        dirty = true;
-                    }
+                    dirty = true; // Keep the gentle ambient liquid wave alive smoothly
 
-                    // Smooth typewriter reveal when live text arrives
+                    // Smooth typewriter reveal
                     if live_preview != view.target_preview {
                         let common = common_prefix_chars(&view.target_preview, &live_preview);
-                        // Keep already-shown matching prefix intact so nothing flashes or restarts!
                         view.shown_chars = view.shown_chars.min(common);
                         view.target_preview = live_preview;
                         if view.target_preview.is_empty() {
@@ -213,8 +274,7 @@ impl FloatingWidgetView {
                     let target_len = view.target_preview.chars().count();
                     if view.shown_chars < target_len {
                         let backlog = (target_len - view.shown_chars) as f32;
-                        // Adaptive smooth typing speed (~38 chars/s normal, accelerates gracefully if behind)
-                        let chars_per_sec = (38.0 + backlog * 3.0).clamp(38.0, 140.0);
+                        let chars_per_sec = (42.0 + backlog * 3.0).clamp(42.0, 150.0);
                         view.char_accum += chars_per_sec * dt;
                         let step = view.char_accum.floor() as usize;
                         if step > 0 {
@@ -254,6 +314,14 @@ impl FloatingWidgetView {
             last_dark,
             hovered: false,
             hover_leave_at: None,
+            anchor_center_x,
+            anchor_top_y,
+            last_scale: scale,
+            dragging: false,
+            drag_moved: false,
+            drag_start_cursor: (0, 0),
+            drag_start_anchor: (anchor_center_x, anchor_top_y),
+            drag_started_collapsed: false,
             expand_t: 0.0,
             rendered_ease: 0.0,
             smooth_level: 0.0,
@@ -269,11 +337,44 @@ impl FloatingWidgetView {
         }
     }
 
-    fn apply_geometry_for(&self, window: &mut Window, ease: f32) {
+    fn begin_drag(&mut self, collapsed: bool) {
+        if let Some(pos) = get_cursor_pos() {
+            self.dragging = true;
+            self.drag_moved = false;
+            self.drag_start_cursor = pos;
+            self.drag_start_anchor = (self.anchor_center_x, self.anchor_top_y);
+            self.drag_started_collapsed = collapsed;
+            self.hover_leave_at = None;
+        }
+    }
+
+    pub fn sync_position_from_anchor(&mut self, window: &mut Window) {
+        let ease = smootherstep(self.expand_t);
+        self.apply_geometry_for(window, ease);
+    }
+
+    pub fn reset_to_top_center(&mut self, window: &mut Window) {
+        let (cx, ty) = default_widget_anchor(window.scale_factor());
+        self.anchor_center_x = cx;
+        self.anchor_top_y = ty;
+        let ease = smootherstep(self.expand_t);
+        self.apply_geometry_for(window, ease);
+    }
+
+    fn apply_geometry_for(&mut self, window: &mut Window, ease: f32) {
+        self.last_scale = window.scale_factor();
         let w = lerp(COLLAPSED_W, EXPANDED_W, ease);
         let h = lerp(COLLAPSED_H, EXPANDED_H, ease);
         window.resize(size(px(w), px(h)));
-        position_widget_top_center(self.hwnd, w, h, window.scale_factor(), true);
+        position_widget_around_anchor(
+            self.hwnd,
+            self.anchor_center_x,
+            self.anchor_top_y,
+            w,
+            h,
+            self.last_scale,
+            true,
+        );
     }
 }
 
@@ -302,22 +403,42 @@ fn lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
     }
 }
 
-/// Fluid 7-bar audio waveform reflecting smoothed microphone energy.
-fn render_waveform(level: f32, is_rec: bool, phase: f32, bar_color: Hsla) -> impl IntoElement {
-    let weights: [f32; 7] = [0.45, 0.72, 0.94, 1.0, 0.90, 0.68, 0.42];
+/// Lush 9-bar symmetric liquid-glass waveform:
+/// - Smooth bell-curve taper at edges
+/// - Dual-harmonic organic motion so it feels fluid and alive when speaking
+/// - Gentle glassy shimmer when idle (clearly shows speaking vs idle at a glance)
+fn render_liquid_wave(
+    level: f32,
+    is_rec: bool,
+    phase: f32,
+    primary_color: Hsla,
+    edge_color: Hsla,
+    compact: bool,
+) -> impl IntoElement {
+    let weights: [f32; 9] = [0.28, 0.52, 0.78, 0.94, 1.0, 0.94, 0.78, 0.52, 0.28];
+    let max_h = if compact { 20.0 } else { 18.0 };
+    let bar_w = if compact { 3.5 } else { 3.0 };
+    let gap = if compact { 4.5 } else { 3.5 };
+
     let bars = weights.into_iter().enumerate().map(|(i, w)| {
-        let wave = ((phase + i as f32 * 0.85).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let h1 = (phase + i as f32 * 0.65).sin() * 0.5 + 0.5;
+        let h2 = (phase * 1.6 - i as f32 * 0.45).cos() * 0.5 + 0.5;
+        let wave = (h1 * 0.65 + h2 * 0.35).clamp(0.0, 1.0);
+
         let h_px = if is_rec {
-            let energy = (level * 1.3).clamp(0.14, 1.0);
-            5.0 + (15.5 * energy * w * (0.40 + 0.60 * wave))
+            let energy = (level * 1.35).clamp(0.16, 1.0);
+            4.0 + ((max_h - 4.0) * energy * w * (0.35 + 0.65 * wave))
         } else {
-            4.0 + (4.5 * w * wave)
+            // Serene liquid ripple when idle
+            3.5 + (5.0 * w * (0.35 + 0.65 * wave))
         };
+
+        let bar_col = lerp_color(edge_color, primary_color, w);
         div()
-            .w(px(3.5))
+            .w(px(bar_w))
             .h(px(h_px))
-            .rounded(px(2.0))
-            .bg(bar_color)
+            .rounded_full()
+            .bg(bar_col)
     });
 
     div()
@@ -325,8 +446,8 @@ fn render_waveform(level: f32, is_rec: bool, phase: f32, bar_color: Hsla) -> imp
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
-        .h(px(22.0))
+        .gap(px(gap))
+        .h(px(max_h + 2.0))
         .flex_shrink_0()
         .children(bars)
 }
@@ -382,47 +503,49 @@ impl Render for FloatingWidgetView {
         };
 
         let dot_pulse = (self.wave_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-        let dot_color = if silence_rem.is_some() {
-            t.warning
-        } else if is_rec {
-            with_alpha(t.danger, 0.72 + 0.28 * dot_pulse)
-        } else {
-            t.accent
-        };
 
-        let wave_color = if silence_rem.is_some() {
-            t.warning
+        // Luminous liquid-glass wave colors
+        let (wave_primary, wave_edge): (Hsla, Hsla) = if silence_rem.is_some() {
+            (t.warning, with_alpha(t.warning, 0.55))
         } else if is_rec {
-            if self.smooth_level > 0.07 {
-                t.accent_hover
+            if self.smooth_level > 0.06 {
+                // Vibrant cyan/teal glow when actively speaking
+                (rgb_hsla(0x5EEAD4), rgb_hsla(0x0EA5E9))
             } else {
-                t.danger
+                // Soft coral pulse when listening quietly
+                (rgb_hsla(0xFB7185), rgb_hsla(0xF43F5E))
             }
         } else if t.is_dark {
-            rgba(0xF1F5F9D8).into()
+            (rgba(0xF8FAFCC8).into(), rgba(0x94A3B888).into())
         } else {
-            rgba(0x1E293BD0).into()
+            (rgba(0x0F172AC0).into(), rgba(0x47556980).into())
         };
 
+        // Layered Liquid Glass surface (balanced translucency + real Windows blur + specular top sheen)
         let glass_bg = if t.is_dark {
-            rgba(0x111827F2)
+            rgba(0x0F172AD8)
         } else {
-            rgba(0xF8FAFCF5)
+            rgba(0xF8FAFCE0)
         };
         let glass_border: Hsla = if silence_rem.is_some() {
             t.warning
         } else if is_rec {
-            t.danger
+            lerp_color(rgba(0xFB7185A8).into(), rgba(0x5EEAD4C8).into(), self.smooth_level.clamp(0.0, 1.0))
         } else if t.is_dark {
-            lerp_color(rgba(0xFFFFFF40).into(), rgba(0x2DD4BF78).into(), ease * 0.55)
+            lerp_color(rgba(0xFFFFFF4A).into(), rgba(0x5EEAD475).into(), ease * 0.5)
         } else {
-            rgba(0x0F172A2E).into()
+            rgba(0x0F172A2C).into()
+        };
+        let top_sheen: Hsla = if t.is_dark {
+            rgba(0xFFFFFF32).into()
+        } else {
+            rgba(0xFFFFFFB0).into()
         };
 
-        let entity = cx.entity().clone();
+        let entity_hover = cx.entity().clone();
         let on_hover = move |is_hovered: &bool, _window: &mut Window, cx: &mut gpui::App| {
             let h = *is_hovered;
-            entity.update(cx, |view, cx| {
+            entity_hover.update(cx, |view, cx| {
                 if h {
                     view.hover_leave_at = None;
                     if !view.hovered {
@@ -430,58 +553,63 @@ impl Render for FloatingWidgetView {
                         view.last_frame_at = Instant::now();
                         cx.notify();
                     }
-                } else if view.hovered && view.hover_leave_at.is_none() {
+                } else if !view.dragging && view.hovered && view.hover_leave_at.is_none() {
                     view.hover_leave_at = Some(Instant::now());
                 }
             });
         };
 
-        // Smooth staged cross-fade:
-        // - Collapsed pill fades out smoothly during 0.00..0.38
-        // - Expanded controls glide in gracefully during 0.32..1.00
         let collapsed_alpha = (1.0 - ease / 0.36).clamp(0.0, 1.0);
         let expanded_alpha = ease_out_cubic(((ease - 0.32) / 0.68).clamp(0.0, 1.0));
         let top_glide_y = (1.0 - expanded_alpha) * 10.0;
         let preview_glide_y = (1.0 - expanded_alpha) * 14.0;
 
+        // --- COLLAPSED LIQUID-GLASS WAVE PILL (wave only — clean, minimal, draggable!) ---
         if expanded_alpha < 0.02 {
+            let entity_drag = cx.entity().clone();
             return div()
                 .id("island-collapsed")
+                .relative()
                 .w(px(cur_w))
                 .h(px(cur_h))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(12.0))
+                .gap(px(8.0))
                 .rounded(px(cur_radius))
                 .bg(glass_bg)
                 .border_1()
                 .border_color(glass_border)
-                .cursor_pointer()
+                .overflow_hidden()
+                .cursor_grab()
                 .on_hover(on_hover)
-                .on_click({
-                    let ctrl = self.controller.clone();
-                    move |_, _, _| ctrl.toggle_recording()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    entity_drag.update(cx, |view, _| view.begin_drag(true));
                 })
+                // Subtle top specular glass reflection
                 .child(
                     div()
-                        .size(px(9.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(with_alpha(dot_color, collapsed_alpha)),
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .h(px(1.0))
+                        .bg(with_alpha(top_sheen, collapsed_alpha)),
                 )
-                .child(render_waveform(
+                .child(render_liquid_wave(
                     self.smooth_level,
                     is_rec,
                     self.wave_phase,
-                    with_alpha(wave_color, collapsed_alpha),
+                    with_alpha(wave_primary, collapsed_alpha),
+                    with_alpha(wave_edge, collapsed_alpha),
+                    true,
                 ))
                 .when_some(silence_rem, |el, rem| {
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(with_alpha(t.warning, collapsed_alpha))
                             .child(format!("{}s", rem.ceil() as u32)),
@@ -490,6 +618,7 @@ impl Render for FloatingWidgetView {
                 .into_any_element();
         }
 
+        // --- EXPANDED LIQUID-GLASS ISLAND (revealed smoothly on hover, draggable anywhere!) ---
         let status_text = if is_finalizing {
             "Finalizing…".to_string()
         } else if let Some(rem) = silence_rem {
@@ -516,14 +645,15 @@ impl Render for FloatingWidgetView {
         );
 
         let is_live_text = self.shown_chars > 0 && !self.target_preview.is_empty();
+        let live_full = take_chars(&self.target_preview, self.shown_chars);
         let fallback_text = if is_rec {
-            "Listening… typing live into your active app".to_string()
+            "Listening… finalized sentences append live into your app".to_string()
         } else if is_finalizing {
             "Completing transcription…".to_string()
         } else if let Some(last) = &snap.latest_entry {
-            tail_window(&last.text, 62)
+            tail_window(&last.text, 64)
         } else {
-            "Click record or press hotkey to dictate live".to_string()
+            "Drag to move anywhere · Click record or press hotkey".to_string()
         };
         let display_is_rtl = contains_rtl(if is_live_text {
             &self.target_preview
@@ -533,13 +663,12 @@ impl Render for FloatingWidgetView {
         let has_content = is_live_text || snap.latest_entry.is_some();
         let has_latest = snap.latest_entry.is_some();
 
-        // Smooth trailing window so the newest spoken word is always front and center
         let prefix_display = tail_window(&self.word_prefix, 48);
         let fresh_display = self.word_fresh.clone();
         let word_ease = smootherstep(self.word_fade_t);
         let fresh_color = with_alpha(
             lerp_color(t.accent_hover, t.text_primary, word_ease),
-            expanded_alpha * lerp(0.25, 1.0, word_ease),
+            expanded_alpha * lerp(0.30, 1.0, word_ease),
         );
         let stable_color = with_alpha(t.text_primary, expanded_alpha);
 
@@ -548,6 +677,7 @@ impl Render for FloatingWidgetView {
         let ctrl_copy = self.controller.clone();
         let ctrl_open = self.controller.clone();
         let ctrl_hide = self.controller.clone();
+        let entity_drag = cx.entity().clone();
 
         let btn_bg = with_alpha(
             if t.is_dark {
@@ -560,12 +690,17 @@ impl Render for FloatingWidgetView {
 
         div()
             .id("island-expanded")
+            .relative()
             .w(px(cur_w))
             .h(px(cur_h))
             .flex()
             .flex_col()
             .justify_between()
-            .bg(glass_bg)
+            .bg(if t.is_dark {
+                rgba(0x0F172AE8)
+            } else {
+                rgba(0xF8FAFCF0)
+            })
             .border_1()
             .border_color(glass_border)
             .rounded(px(cur_radius))
@@ -573,8 +708,22 @@ impl Render for FloatingWidgetView {
             .py(px(10.0))
             .gap(px(8.0))
             .overflow_hidden()
+            .cursor_grab()
             .on_hover(on_hover)
-            // Top bar gliding smoothly into place
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                entity_drag.update(cx, |view, _| view.begin_drag(false));
+            })
+            // Subtle top specular glass reflection
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(18.0))
+                    .right(px(18.0))
+                    .h(px(1.0))
+                    .bg(with_alpha(top_sheen, expanded_alpha)),
+            )
+            // Top bar
             .child(
                 div()
                     .mt(px(top_glide_y))
@@ -588,7 +737,7 @@ impl Render for FloatingWidgetView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(9.0))
                             .flex_1()
                             .min_w_0()
                             .child(
@@ -659,11 +808,13 @@ impl Render for FloatingWidgetView {
                                         }),
                                 )
                             })
-                            .child(render_waveform(
+                            .child(render_liquid_wave(
                                 self.smooth_level,
                                 is_rec,
                                 self.wave_phase,
-                                with_alpha(wave_color, expanded_alpha),
+                                with_alpha(wave_primary, expanded_alpha),
+                                with_alpha(wave_edge, expanded_alpha),
+                                false,
                             ))
                             .child(
                                 div()
@@ -795,7 +946,7 @@ impl Render for FloatingWidgetView {
                             ),
                     ),
             )
-            // Preview strip with smooth typewriter reveal & trailing-word auto-follow
+            // Preview strip
             .child(
                 div()
                     .mt(px(preview_glide_y))
@@ -809,7 +960,7 @@ impl Render for FloatingWidgetView {
                     .rounded(px(9.0))
                     .bg(with_alpha(
                         if t.is_dark {
-                            rgba(0x020617B8).into()
+                            rgba(0x020617B4).into()
                         } else {
                             rgba(0xFFFFFFCC).into()
                         },
@@ -827,52 +978,83 @@ impl Render for FloatingWidgetView {
                     .overflow_hidden()
                     .when(display_is_rtl, |el| el.justify_end())
                     .child(if is_live_text {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .when(display_is_rtl, |el| el.justify_end())
-                            .when(!prefix_display.is_empty(), |el| {
-                                el.child(
+                        if display_is_rtl {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .when(is_rec, |el| {
+                                    el.child(
+                                        div()
+                                            .mr(px(5.0))
+                                            .w(px(2.0))
+                                            .h(px(13.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(with_alpha(
+                                                t.accent,
+                                                expanded_alpha * (0.20 + 0.80 * dot_pulse),
+                                            )),
+                                    )
+                                })
+                                .child(
                                     div()
                                         .text_xs()
                                         .text_color(stable_color)
                                         .truncate()
-                                        .child(SharedString::from(prefix_display)),
+                                        .child(SharedString::from(tail_window(&live_full, 62))),
                                 )
-                            })
-                            .when(!fresh_display.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(if word_ease < 0.85 { 3.0 } else { 0.0 }))
-                                        .rounded(px(4.0))
-                                        .bg(with_alpha(
-                                            t.accent_soft,
-                                            expanded_alpha * (1.0 - word_ease) * 0.95,
-                                        ))
-                                        .text_xs()
-                                        .text_color(fresh_color)
-                                        .child(SharedString::from(fresh_display)),
-                                )
-                            })
-                            .when(is_rec, |el| {
-                                el.child(
-                                    div()
-                                        .ml(px(4.0))
-                                        .w(px(2.0))
-                                        .h(px(13.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(with_alpha(
-                                            t.accent,
-                                            expanded_alpha * (0.20 + 0.80 * dot_pulse),
-                                        )),
-                                )
-                            })
-                            .into_any_element()
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .when(!prefix_display.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(stable_color)
+                                            .truncate()
+                                            .child(SharedString::from(prefix_display)),
+                                    )
+                                })
+                                .when(!fresh_display.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(if word_ease < 0.85 { 3.0 } else { 0.0 }))
+                                            .rounded(px(4.0))
+                                            .bg(with_alpha(
+                                                t.accent_soft,
+                                                expanded_alpha * (1.0 - word_ease) * 0.95,
+                                            ))
+                                            .text_xs()
+                                            .text_color(fresh_color)
+                                            .child(SharedString::from(fresh_display)),
+                                    )
+                                })
+                                .when(is_rec, |el| {
+                                    el.child(
+                                        div()
+                                            .ml(px(4.0))
+                                            .w(px(2.0))
+                                            .h(px(13.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(with_alpha(
+                                                t.accent,
+                                                expanded_alpha * (0.20 + 0.80 * dot_pulse),
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                     } else {
                         div()
                             .w_full()
@@ -892,4 +1074,8 @@ impl Render for FloatingWidgetView {
             )
             .into_any_element()
     }
+}
+
+fn rgb_hsla(hex: u32) -> Hsla {
+    gpui::rgb(hex).into()
 }

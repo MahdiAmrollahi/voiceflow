@@ -20,10 +20,18 @@ pub enum ActiveTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    All,
+    Persian,
+    English,
+}
+
 pub struct MainWindowView {
     controller: Arc<AppController>,
     last_version: u64,
     active_tab: ActiveTab,
+    history_filter: HistoryFilter,
     confirm_clear_history: bool,
     last_preview: String,
     shown_chars: usize,
@@ -133,6 +141,7 @@ impl MainWindowView {
             controller,
             last_version,
             active_tab: ActiveTab::Home,
+            history_filter: HistoryFilter::All,
             confirm_clear_history: false,
             last_preview: String::new(),
             shown_chars: 0,
@@ -906,10 +915,28 @@ impl MainWindowView {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_muted)
-                                    .child("LIVE TRANSCRIPTION PREVIEW"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child("LIVE TRANSCRIPTION PREVIEW"),
+                                    )
+                                    .when(!preview.is_empty(), |el| {
+                                        let c_copy = self.controller.clone();
+                                        let txt = preview.clone();
+                                        el.child(small_action_btn(
+                                            "home-copy-live",
+                                            "Copy Live",
+                                            t,
+                                            false,
+                                            move || c_copy.copy_text(&txt),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -928,60 +955,94 @@ impl MainWindowView {
                                     .child(if !preview.is_empty() {
                                         let word_ease = 1.0 - (1.0 - self.word_anim_t.clamp(0.0, 1.0)).powi(3);
                                         let pulse = (self.cursor_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                                        let mut fresh_col = t.text_primary;
-                                        fresh_col.h = t.accent_hover.h + (t.text_primary.h - t.accent_hover.h) * word_ease;
-                                        fresh_col.s = t.accent_hover.s + (t.text_primary.s - t.accent_hover.s) * word_ease;
-                                        fresh_col.l = t.accent_hover.l + (t.text_primary.l - t.accent_hover.l) * word_ease;
-                                        fresh_col.a = (0.3 + 0.7 * word_ease).clamp(0.0, 1.0);
-                                        let mut glow_bg = t.accent_soft;
-                                        glow_bg.a *= (1.0 - word_ease) * 0.9;
                                         let mut cur_col = t.accent;
                                         cur_col.a = 0.25 + 0.75 * pulse;
 
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .when(preview_rtl, |el| el.justify_end())
-                                            .when(!self.word_prefix.is_empty(), |el| {
-                                                el.child(
+                                        if preview_rtl {
+                                            // Single coherent Persian string so RTL word order stays 100% accurate.
+                                            let shown_rtl: String = self
+                                                .last_preview
+                                                .chars()
+                                                .take(self.shown_chars.max(1))
+                                                .collect();
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .when(is_rec, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .mr(px(6.0))
+                                                            .w(px(2.5))
+                                                            .h(px(16.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(cur_col),
+                                                    )
+                                                })
+                                                .child(
                                                     div()
                                                         .text_sm()
                                                         .line_height(px(23.0))
                                                         .text_color(t.text_primary)
-                                                        .child(SharedString::from(self.word_prefix.clone())),
+                                                        .child(SharedString::from(shown_rtl)),
                                                 )
-                                            })
-                                            .when(!self.word_fresh.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(if self.word_anim_t < 0.9 { 3.0 } else { 0.0 }))
-                                                        .rounded(px(4.0))
-                                                        .bg(glow_bg)
-                                                        .text_sm()
-                                                        .line_height(px(23.0))
-                                                        .font_weight(if self.word_anim_t < 0.7 {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(fresh_col)
-                                                        .child(SharedString::from(self.word_fresh.clone())),
-                                                )
-                                            })
-                                            .when(is_rec, |el| {
-                                                el.child(
-                                                    div()
-                                                        .ml(px(5.0))
-                                                        .w(px(2.5))
-                                                        .h(px(16.0))
-                                                        .rounded_full()
-                                                        .bg(cur_col),
-                                                )
-                                            })
-                                            .into_any_element()
+                                                .into_any_element()
+                                        } else {
+                                            let mut fresh_col = t.text_primary;
+                                            fresh_col.h = t.accent_hover.h + (t.text_primary.h - t.accent_hover.h) * word_ease;
+                                            fresh_col.s = t.accent_hover.s + (t.text_primary.s - t.accent_hover.s) * word_ease;
+                                            fresh_col.l = t.accent_hover.l + (t.text_primary.l - t.accent_hover.l) * word_ease;
+                                            fresh_col.a = (0.3 + 0.7 * word_ease).clamp(0.0, 1.0);
+                                            let mut glow_bg = t.accent_soft;
+                                            glow_bg.a *= (1.0 - word_ease) * 0.9;
+
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .when(!self.word_prefix.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_sm()
+                                                            .line_height(px(23.0))
+                                                            .text_color(t.text_primary)
+                                                            .child(SharedString::from(self.word_prefix.clone())),
+                                                    )
+                                                })
+                                                .when(!self.word_fresh.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(if self.word_anim_t < 0.9 { 3.0 } else { 0.0 }))
+                                                            .rounded(px(4.0))
+                                                            .bg(glow_bg)
+                                                            .text_sm()
+                                                            .line_height(px(23.0))
+                                                            .font_weight(if self.word_anim_t < 0.7 {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(fresh_col)
+                                                            .child(SharedString::from(self.word_fresh.clone())),
+                                                    )
+                                                })
+                                                .when(is_rec, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .ml(px(5.0))
+                                                            .w(px(2.5))
+                                                            .h(px(16.0))
+                                                            .rounded_full()
+                                                            .bg(cur_col),
+                                                    )
+                                                })
+                                                .into_any_element()
+                                        }
                                     } else {
                                         div()
                                             .w_full()
@@ -1188,7 +1249,17 @@ impl MainWindowView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let count = snap.history.len();
+        let total_count = snap.history.len();
+        let filtered: Vec<&HistoryEntry> = snap
+            .history
+            .iter()
+            .filter(|e| match self.history_filter {
+                HistoryFilter::All => true,
+                HistoryFilter::Persian => e.language.eq_ignore_ascii_case("fa"),
+                HistoryFilter::English => e.language.eq_ignore_ascii_case("en"),
+            })
+            .collect();
+        let count = filtered.len();
         let ctrl_clear = self.controller.clone();
 
         div()
@@ -1206,11 +1277,14 @@ impl MainWindowView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_xl()
@@ -1222,43 +1296,122 @@ impl MainWindowView {
                                 div()
                                     .text_xs()
                                     .text_color(t.text_secondary)
+                                    .truncate()
                                     .child(format!(
                                         "Stored locally at {}",
                                         snap.config.data_dir.display()
                                     )),
                             ),
                     )
-                    .when(count > 0, |el| {
-                        el.child(if self.confirm_clear_history {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            // Language filter pills
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(3.0))
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(t.bg_surface)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .children(
+                                        [
+                                            ("All", HistoryFilter::All),
+                                            ("فارسی", HistoryFilter::Persian),
+                                            ("English", HistoryFilter::English),
+                                        ]
+                                        .into_iter()
+                                        .map(|(lbl, f)| {
+                                            let active = self.history_filter == f;
+                                            div()
+                                                .id(SharedString::from(format!("hf-{lbl}")))
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    t.accent
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .text_xs()
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active {
+                                                    t.accent_text
+                                                } else {
+                                                    t.text_secondary
+                                                })
+                                                .child(lbl)
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.history_filter = f;
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    ),
+                            )
+                            .when(total_count > 0, |el| {
+                                el.child(if self.confirm_clear_history {
                                     div()
-                                        .id("hist-clear-confirm")
-                                        .px(px(12.0))
-                                        .h(px(32.0))
                                         .flex()
-                                        .items_center()
-                                        .rounded(px(8.0))
-                                        .bg(t.danger)
-                                        .hover(|s| s.bg(t.danger_hover))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(gpui::white())
-                                        .child("Confirm Delete All")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            ctrl_clear.clear_history();
-                                            view.confirm_clear_history = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("hist-clear-confirm")
+                                                .px(px(12.0))
+                                                .h(px(32.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(8.0))
+                                                .bg(t.danger)
+                                                .hover(|s| s.bg(t.danger_hover))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(gpui::white())
+                                                .child("Confirm Delete All")
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    ctrl_clear.clear_history();
+                                                    view.confirm_clear_history = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("hist-clear-cancel")
+                                                .px(px(10.0))
+                                                .h(px(32.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(8.0))
+                                                .bg(t.bg_surface)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .child("Cancel")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.confirm_clear_history = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
                                     div()
-                                        .id("hist-clear-cancel")
-                                        .px(px(10.0))
+                                        .id("hist-clear-btn")
+                                        .px(px(12.0))
                                         .h(px(32.0))
                                         .flex()
                                         .items_center()
@@ -1266,42 +1419,22 @@ impl MainWindowView {
                                         .bg(t.bg_surface)
                                         .border_1()
                                         .border_color(t.border)
+                                        .hover(|s| s.border_color(t.danger))
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(t.text_secondary)
-                                        .child("Cancel")
+                                        .text_color(t.danger)
+                                        .child("Clear History")
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.confirm_clear_history = false;
+                                            view.confirm_clear_history = true;
                                             cx.notify();
-                                        })),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id("hist-clear-btn")
-                                .px(px(12.0))
-                                .h(px(32.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(8.0))
-                                .bg(t.bg_surface)
-                                .border_1()
-                                .border_color(t.border)
-                                .hover(|s| s.border_color(t.danger))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(t.danger)
-                                .child("Clear History")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.confirm_clear_history = true;
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        })
-                    }),
+                                        }))
+                                        .into_any_element()
+                                })
+                            }),
+                    ),
             )
             // Entries
-            .child(if snap.history.is_empty() {
+            .child(if filtered.is_empty() {
                 div()
                     .w_full()
                     .p(px(36.0))
@@ -1318,7 +1451,11 @@ impl MainWindowView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
-                            .child("No recordings yet"),
+                            .child(if total_count == 0 {
+                                "No recordings yet"
+                            } else {
+                                "No recordings match this language filter"
+                            }),
                     )
                     .child(
                         div()
@@ -1333,8 +1470,8 @@ impl MainWindowView {
                     .flex_col()
                     .gap(px(10.0))
                     .children(
-                        snap.history
-                            .iter()
+                        filtered
+                            .into_iter()
                             .map(|entry| self.render_history_card(entry, snap.playing_entry_id, t)),
                     )
                     .into_any_element()
@@ -1962,7 +2099,7 @@ impl MainWindowView {
                     ))
                     .child(self.toggle_row(
                         "Live Typing While Speaking",
-                        "Stream words straight into your active app in real time as you speak.",
+                        "Append finalized sentences live into your active app without deleting or rewriting.",
                         cfg.live_insert_while_speaking,
                         t,
                         "tog-livetype",
@@ -2014,7 +2151,7 @@ impl MainWindowView {
                 settings_card("Floating Widget & Windows Integration", t)
                     .child(self.toggle_row(
                         "Show Floating Widget",
-                        "Compact always-on-top recording pill above other windows.",
+                        "Movable always-on-top liquid-glass pill. Drag anywhere to reposition.",
                         snap.widget_visible,
                         t,
                         "tog-widget",
@@ -2022,6 +2159,15 @@ impl MainWindowView {
                             let c = self.controller.clone();
                             move || c.toggle_widget_visibility()
                         },
+                    ))
+                    .child(self.setting_row(
+                        "Widget Position",
+                        "Reset the floating glass pill back to the top-center of your primary screen.",
+                        t,
+                        small_action_btn("set-reset-widget-pos", "Reset to Top-Center", t, false, {
+                            let c = self.controller.clone();
+                            move || c.reset_widget_position()
+                        }),
                     ))
                     .child(self.toggle_row(
                         "Launch at Windows Startup",
@@ -2060,12 +2206,18 @@ impl MainWindowView {
                             .children([1_usize, 2, 4, 6].into_iter().map(|n| {
                                 let active = cfg.asr_threads == n;
                                 let c = self.controller.clone();
+                                let ready = snap.model_status.is_ready();
                                 choice_chip(
                                     SharedString::from(format!("thr-{n}")),
                                     format!("{n}"),
                                     active,
                                     t,
-                                    move || c.update_config(|cfg| cfg.asr_threads = n),
+                                    move || {
+                                        c.update_config(|cfg| cfg.asr_threads = n);
+                                        if ready {
+                                            c.load_model_in_background();
+                                        }
+                                    },
                                 )
                             })),
                     ))

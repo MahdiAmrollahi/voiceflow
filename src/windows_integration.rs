@@ -26,6 +26,7 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
@@ -36,7 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, HICON, HWND_TOPMOST, ICONINFO, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
@@ -677,31 +679,73 @@ pub fn configure_floating_widget_hwnd(raw_hwnd: isize, is_dark: bool) {
     }
 }
 
-/// Centers the floating widget horizontally near the top edge of the primary display.
-/// Uses `SWP_NOSIZE` when `keep_size` is true so GPUI owns its swapchain dimensions cleanly.
-pub fn position_widget_top_center(
+/// Returns the default top-center anchor `(center_x, top_y)` in physical screen pixels.
+pub fn default_widget_anchor(scale_factor: f32) -> (i32, i32) {
+    unsafe {
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let top_margin = (12.0 * scale_factor).round() as i32;
+        (screen_w / 2, top_margin)
+    }
+}
+
+/// Returns the current cursor position `(x, y)` in physical screen pixels.
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true if the primary (left) mouse button is currently physically held down.
+pub fn is_left_mouse_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Positions the floating widget centered horizontally around `center_x` at `top_y`,
+/// clamped cleanly within the full virtual desktop (supports multi-monitor setups!).
+/// Returns the actual applied `(x, y)` top-left physical coordinates.
+pub fn position_widget_around_anchor(
     raw_hwnd: isize,
+    center_x: i32,
+    top_y: i32,
     logical_width: f32,
     logical_height: f32,
     scale_factor: f32,
     keep_size: bool,
-) {
+) -> (i32, i32) {
     if raw_hwnd == 0 {
-        return;
+        return (0, 0);
     }
     unsafe {
         let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+
         let w = (logical_width * scale_factor).round() as i32;
         let h = (logical_height * scale_factor).round() as i32;
-        let top_margin = (10.0 * scale_factor).round() as i32;
-        let x = ((screen_w - w) / 2).max(0);
+        let pad = (6.0 * scale_factor).round() as i32;
+
+        let min_x = vx + pad;
+        let max_x = (vx + vw - w - pad).max(min_x);
+        let min_y = vy + pad;
+        let max_y = (vy + vh - h - pad).max(min_y);
+
+        let x = (center_x - w / 2).clamp(min_x, max_x);
+        let y = top_y.clamp(min_y, max_y);
+
         let flags = if keep_size {
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
         } else {
             SWP_NOACTIVATE | SWP_NOZORDER
         };
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, top_margin, w, h, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
+        (x, y)
     }
 }
 

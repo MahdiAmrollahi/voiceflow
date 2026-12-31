@@ -141,7 +141,7 @@ fn main() {
                 focus: false,
                 show: initial_snap.widget_visible,
                 kind: WindowKind::PopUp,
-                is_movable: false,
+                is_movable: true,
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Blurred,
@@ -204,18 +204,20 @@ fn main() {
                                     windows_integration::configure_floating_widget_hwnd(
                                         view.hwnd, is_dark,
                                     );
-                                    windows_integration::position_widget_top_center(
-                                        view.hwnd,
-                                        ui::floating_widget::COLLAPSED_W,
-                                        ui::floating_widget::COLLAPSED_H,
-                                        window.scale_factor(),
-                                        false,
-                                    );
+                                    view.sync_position_from_anchor(window);
                                     apply_window_visibility(view.hwnd, true, false);
                                     cx.notify();
                                 });
                             }
                             ctrl_actions.set_widget_visible_flag(true);
+                        }
+                        WindowAction::ResetWidgetPosition => {
+                            if let Some(h) = widget_handle {
+                                let _ = h.update(cx, |view, window, cx| {
+                                    view.reset_to_top_center(window);
+                                    cx.notify();
+                                });
+                            }
                         }
                         WindowAction::HideWidget => {
                             if let Some(h) = widget_handle {

@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
 
@@ -136,65 +136,48 @@ fn send_unicode_string(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends `count` backspace keystrokes to replace divergent live-typed text.
-pub fn send_backspaces(count: usize) -> Result<()> {
-    if count == 0 {
-        return Ok(());
+/// Computes the text to **append** without ever deleting or rewriting already-typed text.
+/// Returns `None` when there is nothing new to type.
+pub fn compute_append_delta(already_typed: &str, latest_text: &str) -> Option<String> {
+    if latest_text.is_empty() || latest_text == already_typed {
+        return None;
     }
-    let input_size = std::mem::size_of::<INPUT>() as i32;
-    const CHUNK: usize = 32;
-    let mut remaining = count;
-    while remaining > 0 {
-        let batch = remaining.min(CHUNK);
-        let mut inputs = Vec::with_capacity(batch * 2);
-        for _ in 0..batch {
-            inputs.push(vk_input(VK_BACK, false));
-            inputs.push(vk_input(VK_BACK, true));
-        }
-        let sent = unsafe { SendInput(&inputs, input_size) };
-        if sent == 0 {
-            return Err(anyhow!("SendInput backspace returned 0"));
-        }
-        remaining -= batch;
-        if remaining > 0 {
-            std::thread::sleep(Duration::from_millis(4));
-        }
+    if already_typed.is_empty() {
+        return Some(latest_text.to_string());
     }
-    Ok(())
+    if let Some(suffix) = latest_text.strip_prefix(already_typed) {
+        return if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.to_string())
+        };
+    }
+
+    // If a rare revision altered punctuation/spacing earlier in the committed buffer,
+    // never delete/rewrite the user's document — only append genuinely new trailing words.
+    let typed_words = already_typed.split_whitespace().count();
+    let latest_words: Vec<&str> = latest_text.split_whitespace().collect();
+    if latest_words.len() <= typed_words {
+        return None;
+    }
+    let tail = latest_words[typed_words..].join(" ");
+    if tail.is_empty() {
+        return None;
+    }
+    if already_typed.ends_with(char::is_whitespace) {
+        Some(tail)
+    } else {
+        Some(format!(" {tail}"))
+    }
 }
 
-/// Computes the longest common character prefix between `already_typed` and `target`,
-/// backspaces any divergent UTF-16 suffix, and types the new suffix live using `SendInput`
-/// Unicode input (works natively for Persian, ZWNJ, English, and mixed text).
-pub fn apply_live_diff(already_typed: &str, target: &str) -> Result<()> {
-    if already_typed == target {
+/// Appends finalized text directly into the currently focused control via Unicode `SendInput`
+/// without moving the cursor backwards or deleting existing text.
+pub fn append_text(delta: &str) -> Result<()> {
+    if delta.is_empty() {
         return Ok(());
     }
-    let common_bytes = common_prefix_bytes(already_typed, target);
-    let old_tail = &already_typed[common_bytes..];
-    let new_tail = &target[common_bytes..];
-
-    // On Windows text controls, VK_BACK removes one UTF-16 code point (BMP chars incl. Persian/ZWNJ).
-    let backspaces = old_tail.chars().count();
-    if backspaces > 0 {
-        send_backspaces(backspaces)?;
-    }
-    if !new_tail.is_empty() {
-        send_unicode_string(new_tail)?;
-    }
-    Ok(())
-}
-
-/// Byte length of the longest common UTF-8 character prefix between two strings.
-pub fn common_prefix_bytes(a: &str, b: &str) -> usize {
-    let mut byte_idx = 0;
-    for (ca, cb) in a.chars().zip(b.chars()) {
-        if ca != cb {
-            break;
-        }
-        byte_idx += ca.len_utf8();
-    }
-    byte_idx
+    send_unicode_string(delta)
 }
 
 fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
@@ -254,15 +237,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn computes_common_prefix_on_utf8_boundaries_for_persian_and_english() {
-        assert_eq!(common_prefix_bytes("hello world", "hello there"), 6);
-        let a = "سلام دنیا";
-        let b = "سلام دوستان";
-        let p = common_prefix_bytes(a, b);
-        assert_eq!(&a[..p], "سلام د");
-        assert_eq!(&a[p..], "نیا");
-        assert_eq!(&b[p..], "وستان");
-        assert_eq!(common_prefix_bytes("same", "same"), 4);
-        assert_eq!(common_prefix_bytes("", "abc"), 0);
+    fn append_delta_never_deletes_or_rewrites_committed_sentences() {
+        assert_eq!(
+            compute_append_delta("", "سلام دنیا."),
+            Some("سلام دنیا.".to_string())
+        );
+        assert_eq!(
+            compute_append_delta("سلام دنیا.", "سلام دنیا. خوبی؟"),
+            Some(" خوبی؟".to_string())
+        );
+        assert_eq!(compute_append_delta("سلام دنیا.", "سلام دنیا."), None);
+        // Earlier punctuation revision must NOT rewrite — only append new trailing words.
+        assert_eq!(
+            compute_append_delta("خب سلام علیکم.", "خب، سلام علیکم. من خوبم."),
+            Some(" من خوبم.".to_string())
+        );
+        assert_eq!(
+            compute_append_delta("خب سلام علیکم.", "خب، سلام علیکم."),
+            None
+        );
     }
 }

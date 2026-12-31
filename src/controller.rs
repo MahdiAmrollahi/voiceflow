@@ -75,7 +75,16 @@ impl RecordingState {
                 open,
                 tail,
                 ..
-            } => crate::asr_engine::combine_preview(committed, open, tail),
+            } => {
+                // Prefer stable `committed + open` (full-context pass) to avoid noisy greedy tail flicker;
+                // only show `tail` while `open` is still empty.
+                let tail_hint = if open.trim().is_empty() {
+                    tail.as_str()
+                } else {
+                    ""
+                };
+                crate::asr_engine::combine_preview(committed, open, tail_hint)
+            }
             _ => String::new(),
         }
     }
@@ -102,6 +111,7 @@ pub enum WindowAction {
     ShowMain,
     ShowWidget,
     HideWidget,
+    ResetWidgetPosition,
     Quit,
 }
 
@@ -111,7 +121,6 @@ struct ActiveSessionHandle {
     target_hwnd: isize,
     live_typed_text: String,
     last_committed_len: usize,
-    last_live_type_at: Instant,
 }
 
 pub struct AppController {
@@ -225,6 +234,27 @@ impl AppController {
                 WindowAction::ShowWidget
             });
         }
+    }
+
+    pub fn save_widget_anchor(&self, center_x: i32, top_y: i32) {
+        let mut s = self.inner.state.lock();
+        if s.config.widget_position != Some((center_x, top_y)) {
+            s.config.widget_position = Some((center_x, top_y));
+            let _ = s.config.save();
+        }
+    }
+
+    pub fn reset_widget_position(&self) {
+        {
+            let mut s = self.inner.state.lock();
+            s.config.widget_position = None;
+            let _ = s.config.save();
+            s.version += 1;
+        }
+        if let Some(tx) = self.inner.window_action_tx.lock().as_ref() {
+            let _ = tx.send(WindowAction::ResetWidgetPosition);
+        }
+        self.inner.toast("Widget reset to top-center", false);
     }
 
     pub fn quit(&self) {
@@ -363,7 +393,6 @@ impl AppController {
             target_hwnd,
             live_typed_text: String::new(),
             last_committed_len: 0,
-            last_live_type_at: Instant::now(),
         });
 
         let initial_lang = match cfg.language_mode {
@@ -429,38 +458,23 @@ impl AppController {
                                     s.config.live_insert_while_speaking,
                                 )
                             };
-                            if live_cfg.0 && live_cfg.1 {
-                                // Type stable committed text immediately, plus all settled `open` words
-                                // (holding back only the single last still-forming word so active PC apps
-                                // stay silky-smooth with minimal backspaces/flicker!).
-                                let settled_open = match open.rfind(' ') {
-                                    Some(idx) => &open[..idx],
-                                    None => "",
-                                };
-                                let target = crate::asr_engine::combine_preview(
-                                    &committed,
-                                    settled_open,
-                                    "",
-                                );
+                            if live_cfg.0 && live_cfg.1 && !committed.is_empty() {
+                                // Append-only live typing: ONLY type TinyASR's finalized `committed`
+                                // words into the active PC app. Never type unstable `open`/`tail`,
+                                // and never backspace/delete/rewrite existing text!
                                 let mut session_guard = inner.active_session.lock();
-                                if let Some(handle) = session_guard.as_mut() {
-                                    let committed_grew =
-                                        committed.len() > handle.last_committed_len;
-                                    let elapsed_ms = handle.last_live_type_at.elapsed().as_millis();
-                                    if !target.is_empty()
-                                        && target != handle.live_typed_text
-                                        && (committed_grew || elapsed_ms >= 140)
-                                    {
-                                        if let Err(e) = text_output::apply_live_diff(
-                                            &handle.live_typed_text,
-                                            &target,
-                                        ) {
-                                            warn!("Live typing diff failed: {e}");
-                                        } else {
-                                            handle.live_typed_text = target;
-                                            handle.last_committed_len = committed.len();
-                                            handle.last_live_type_at = Instant::now();
-                                        }
+                                if let Some(handle) = session_guard.as_mut()
+                                    && committed.len() > handle.last_committed_len
+                                    && let Some(delta) = text_output::compute_append_delta(
+                                        &handle.live_typed_text,
+                                        &committed,
+                                    )
+                                {
+                                    if let Err(e) = text_output::append_text(&delta) {
+                                        warn!("Live append failed: {e}");
+                                    } else {
+                                        handle.live_typed_text.push_str(&delta);
+                                        handle.last_committed_len = committed.len();
                                     }
                                 }
                             }
@@ -1005,7 +1019,11 @@ impl Inner {
 
         if cfg.auto_insert_text {
             let insert_result = if !already_typed.is_empty() {
-                text_output::apply_live_diff(&already_typed, &output_text)
+                // Append-only finish: NEVER backspace/delete already-typed sentences.
+                match text_output::compute_append_delta(&already_typed, &output_text) {
+                    Some(delta) => text_output::append_text(&delta),
+                    None => Ok(()),
+                }
             } else {
                 text_output::insert_text(
                     &output_text,
@@ -1039,11 +1057,7 @@ impl Inner {
 
     fn handle_session_cancelled(&self) {
         if let Some(handle) = self.active_session.lock().take() {
-            // Erase any text that was live-typed during the cancelled session.
-            if !handle.live_typed_text.is_empty() {
-                let count = handle.live_typed_text.chars().count();
-                let _ = text_output::send_backspaces(count);
-            }
+            // Stop immediately and delete temp audio; never insert remaining words or copy.
             handle.recording.cancel();
         }
         self.update(|s| s.recording = RecordingState::Idle);
